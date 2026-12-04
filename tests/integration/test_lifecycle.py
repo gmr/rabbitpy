@@ -102,8 +102,9 @@ class ConnectionLossTestCase(unittest.TestCase):
         try:
             deleted = run_with_timeout(self, self._delete_queue)
         finally:
-            run_with_timeout(self, self.connection.close)
+            closed = run_with_timeout(self, self.connection.close)
         self.assertNotIsInstance(deleted, BaseException)
+        self.assertNotIsInstance(closed, BaseException)
 
     def _delete_queue(self):
         with rabbitpy.Connection(os.environ['RABBITMQ_URL']) as conn:
