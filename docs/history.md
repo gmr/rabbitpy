@@ -1,8 +1,16 @@
 # Version History
 
-## Unreleased
+## 4.0.0 — *2026-12-04*
 
-- **Breaking:** `Queue` now defaults to `durable=True`. RabbitMQ 4.3 rejects transient non-exclusive queues. Pass `durable=False` with `exclusive=True` for a transient queue.
+- **Breaking:** `Queue` now defaults to `durable=True`. RabbitMQ 4.3 rejects transient non-exclusive queues. Pass `durable=False` with `exclusive=True` for a transient queue. (#164)
+- Fixed hangs when a channel or the connection closes unexpectedly (#168):
+    - A channel that RabbitMQ closed now raises `ChannelClosedException` on the next call
+    - An exception in a `with connection.channel()` block now closes the channel on the server, so the next channel does not fail with `504 CHANNEL_ERROR`
+    - When the socket drops or RabbitMQ closes the connection, waiting consumers now raise and `Connection.closed` is `True`
+    - A reconnect now waits for the AMQP handshake
+    - `Connection.close()` now always stops the IO and heartbeat threads and waits for `Connection.CloseOk`
+- Waiting calls now raise `ConnectionClosed` when the connection is closed, and do not return `None` (#168)
+- Fixed integration tests for RabbitMQ 4.3 (#163)
 
 ## 3.0.0 — *2024-05-08*
 

@@ -3,7 +3,7 @@ rabbitpy, a pythonic RabbitMQ client
 
 """
 
-__version__ = '3.0.2'
+__version__ = '4.0.0'
 
 import logging
 
