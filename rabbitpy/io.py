@@ -9,6 +9,7 @@ import typing
 
 import pamqp.base
 import pamqp.body
+import pamqp.commands
 import pamqp.exceptions
 import pamqp.frame
 import pamqp.header
@@ -17,6 +18,12 @@ import pamqp.heartbeat
 import rabbitpy.events
 import rabbitpy.exceptions
 from rabbitpy.url_parser import SslOptions
+
+# Frames after which the socket close is expected, not an error
+_CONNECTION_CLOSE_FRAMES = (
+    pamqp.commands.Connection.Close,
+    pamqp.commands.Connection.CloseOk,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -41,9 +48,11 @@ class IO(threading.Thread):
         events: rabbitpy.events.Events,
         exceptions: queue.Queue[Exception],
         timeout: float = 0.01,
+        on_close: typing.Callable[[], None] | None = None,
     ) -> None:
         """Initialize the IO thread."""
         super().__init__(daemon=True, name='IO')
+        self._on_close = on_close
         self._events = events
         self._exceptions = exceptions
         self._host = host
@@ -100,6 +109,13 @@ class IO(threading.Thread):
                     pass
             self._closed.set()
             self._events.set(rabbitpy.events.SOCKET_CLOSED)
+            read_queues = list(self._channels.values())
+        if self._on_close is not None:
+            self._on_close()
+        # Wake every reader that is blocked on its queue, so that it sees
+        # the closed connection.
+        for read_queue in read_queues:
+            read_queue.put(None)
 
     def stop(self) -> None:
         """Signal the I/O loop to stop from outside the IO thread.
@@ -189,6 +205,10 @@ class IO(threading.Thread):
 
     def _add_exception(self, exc: Exception) -> None:
         """Add an exception to the exception queue and signal the event."""
+        if self._events.is_set(rabbitpy.events.CHANNEL0_CLOSE):
+            # The AMQP connection is closing, so the socket closes next
+            LOGGER.debug('Ignoring exception while closing: %r', exc)
+            return
         LOGGER.debug('Adding exception %r', exc)
         self._exceptions.put(exc)
         self._events.set(rabbitpy.events.EXCEPTION_RAISED)
@@ -377,6 +397,10 @@ class IO(threading.Thread):
                 self._buffer = remaining
                 self._bytes_read += bytes_read
                 if channel_id is not None:
+                    if channel_id == 0 and isinstance(
+                        frame_value, _CONNECTION_CLOSE_FRAMES
+                    ):
+                        self._events.set(rabbitpy.events.CHANNEL0_CLOSE)
                     self._channels[channel_id].put(frame_value)
 
     def _on_write_ready(self) -> None:

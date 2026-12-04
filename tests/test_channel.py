@@ -3,6 +3,10 @@ Test the rabbitpy.channel classes
 
 """
 
+from unittest import mock
+
+from pamqp import commands
+
 from rabbitpy import exceptions
 from tests import helpers
 
@@ -70,3 +74,35 @@ class ServerCapabilitiesTest(helpers.TestCase):
             exceptions.NotSupportedError,
             self.channel.enable_publisher_confirms,
         )
+
+
+class LifecycleTest(helpers.TestCase):
+    def test_remote_close_replies_and_marks_closed(self):
+        frame = commands.Channel.Close(404, 'NOT_FOUND', 50, 10)
+        with self.assertRaises(exceptions.AMQPNotFound):
+            self.channel._on_remote_close(frame)
+        self.assertTrue(self.channel.closed)
+        self.assertEqual(self.channel.state_description, 'Remotely Closed')
+        write_queue = self.channel._write_queue
+        assert write_queue is not None
+        channel_id, reply = write_queue.get_nowait()
+        self.assertEqual(channel_id, 1)
+        self.assertIsInstance(reply, commands.Channel.CloseOk)
+
+    def test_rpc_after_remote_close_raises(self):
+        self.channel._set_state(self.channel.REMOTE_CLOSED)
+        with self.assertRaises(exceptions.ChannelClosedException):
+            self.channel.rpc(commands.Basic.Qos())
+
+    def test_exit_with_exception_closes_on_server(self):
+        with mock.patch.object(self.channel, 'close') as close:
+            with self.assertRaises(ValueError):
+                with self.channel:
+                    raise ValueError('user error')
+        close.assert_called_once_with()
+        self.assertTrue(self.channel.closed)
+
+    def test_wait_on_frame_raises_when_connection_closed(self):
+        self.connection.closed = True
+        with self.assertRaises(exceptions.ConnectionClosed):
+            self.channel._wait_on_frame(commands.Basic.Deliver)

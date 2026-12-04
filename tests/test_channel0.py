@@ -422,3 +422,41 @@ class TestSendHeartbeat(unittest.TestCase):
         ch0._open = False
         ch0.close()
         mock_io.write_frame.assert_not_called()
+
+
+class TestCloseHandshake(unittest.TestCase):
+    def test_close_waits_for_close_ok(self):
+        ch0, ev, _ = _make()
+        ch0._io = _mock_io()
+        ch0._open = True
+        ev.set(events.CHANNEL0_CLOSED)
+        with mock.patch.object(ev, 'wait', wraps=ev.wait) as wait:
+            ch0.close()
+        wait.assert_called_once_with(events.CHANNEL0_CLOSED, 3)
+        self.assertTrue(ev.is_set(events.CHANNEL0_CLOSE))
+
+    def test_close_ok_ends_run_loop(self):
+        ch0, ev, _ = _make()
+        ch0._open = True
+        ch0.pending_frames.put(commands.Connection.CloseOk())
+        ch0._run_loop()
+        self.assertFalse(ch0.open)
+        self.assertTrue(ev.is_set(events.CHANNEL0_CLOSED))
+
+    def test_server_close_replies_with_close_ok(self):
+        ch0, _, exc = _make()
+        ch0._io = _mock_io()
+        ch0._open = True
+        ch0._handle_runtime_frame(
+            commands.Connection.Close(
+                reply_code=320,
+                reply_text='CONNECTION_FORCED',
+                class_id=0,
+                method_id=0,
+            )
+        )
+        frame = ch0._io.write_frame.call_args[0][1]
+        self.assertIsInstance(frame, commands.Connection.CloseOk)
+        self.assertIsInstance(
+            exc.get_nowait(), exceptions.AMQPConnectionForced
+        )

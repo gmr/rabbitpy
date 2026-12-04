@@ -19,22 +19,21 @@ def _make_conn(url=_DEFAULT_URL, **kwargs):
         return connection.Connection(url, **kwargs)
 
 
-def _make_mock_io(events_obj, *, signal_opened=True):
+def _make_mock_io(conn, *, signal_opened=True):
     m = mock.MagicMock(name='io.IO')
     m.write_trigger = mock.MagicMock()
     m.write_queue = queue.Queue()
     if signal_opened:
 
         def _start():
-            events_obj.set(events.SOCKET_OPENED)
+            # connect() creates a new Events object, so look it up here
+            conn._events.set(events.SOCKET_OPENED)
 
         m.start.side_effect = _start
     return m
 
 
-def _make_mock_ch0(
-    events_obj, *, signal_opened=True, exc_queue=None, exception=None
-):
+def _make_mock_ch0(conn, *, signal_opened=True, exception=None):
     m = mock.MagicMock(name='channel0.Channel0')
     m.pending_frames = queue.Queue()
     m.open = True
@@ -45,13 +44,13 @@ def _make_mock_ch0(
     if signal_opened and exception is None:
 
         def _start(io):
-            events_obj.set(events.CHANNEL0_OPENED)
+            conn._events.set(events.CHANNEL0_OPENED)
 
         m.start.side_effect = _start
-    elif exception is not None and exc_queue is not None:
+    elif exception is not None:
 
         def _start_exc(io):
-            exc_queue.put(exception)
+            conn._exceptions.put(exception)
 
         m.start.side_effect = _start_exc
     return m
@@ -106,17 +105,17 @@ class TestConnectionConnect(unittest.TestCase):
     @mock.patch('rabbitpy.connection.io.IO')
     @mock.patch('rabbitpy.connection.channel0.Channel0')
     def test_happy_path_state_is_open(self, mock_ch0_cls, mock_io_cls):
-        mock_io_cls.return_value = _make_mock_io(self.conn._events)
-        mock_ch0_cls.return_value = _make_mock_ch0(self.conn._events)
+        mock_io_cls.return_value = _make_mock_io(self.conn)
+        mock_ch0_cls.return_value = _make_mock_ch0(self.conn)
         self.conn.connect()
         self.assertTrue(self.conn.is_open)
 
     @mock.patch('rabbitpy.connection.io.IO')
     @mock.patch('rabbitpy.connection.channel0.Channel0')
     def test_context_manager_opens_and_closes(self, mock_ch0_cls, mock_io_cls):
-        mock_io = _make_mock_io(self.conn._events)
+        mock_io = _make_mock_io(self.conn)
         mock_io_cls.return_value = mock_io
-        mock_ch0_cls.return_value = _make_mock_ch0(self.conn._events)
+        mock_ch0_cls.return_value = _make_mock_ch0(self.conn)
         with self.conn:
             self.assertTrue(self.conn.is_open)
         self.assertTrue(self.conn.is_closed)
@@ -127,7 +126,7 @@ class TestConnectionConnect(unittest.TestCase):
         self, mock_ch0_cls, mock_io_cls
     ):
         mock_io_cls.return_value = _make_mock_io(
-            self.conn._events, signal_opened=False
+            self.conn, signal_opened=False
         )
         mock_ch0_cls.return_value = mock.MagicMock()
         with self.assertRaises(RuntimeError):
@@ -154,7 +153,7 @@ class TestConnectionConnect(unittest.TestCase):
     def test_negotiation_timeout_raises_runtime_error(
         self, mock_ch0_cls, mock_io_cls, mock_time
     ):
-        mock_io_cls.return_value = _make_mock_io(self.conn._events)
+        mock_io_cls.return_value = _make_mock_io(self.conn)
         mock_ch0 = mock.MagicMock()
         mock_ch0.pending_frames = queue.Queue()
         mock_ch0_cls.return_value = mock_ch0
@@ -168,12 +167,11 @@ class TestConnectionConnect(unittest.TestCase):
     @mock.patch('rabbitpy.connection.io.IO')
     @mock.patch('rabbitpy.connection.channel0.Channel0')
     def test_negotiation_exception_propagates(self, mock_ch0_cls, mock_io_cls):
-        mock_io_cls.return_value = _make_mock_io(self.conn._events)
+        mock_io_cls.return_value = _make_mock_io(self.conn)
         exc = exceptions.AMQPAccessRefused('access refused')
         mock_ch0_cls.return_value = _make_mock_ch0(
-            self.conn._events,
+            self.conn,
             signal_opened=False,
-            exc_queue=self.conn._exceptions,
             exception=exc,
         )
         with self.assertRaises(exceptions.AMQPAccessRefused):
@@ -185,8 +183,8 @@ class TestConnectionConnect(unittest.TestCase):
     def test_heartbeat_started_when_interval_nonzero(
         self, mock_ch0_cls, mock_io_cls
     ):
-        mock_io_cls.return_value = _make_mock_io(self.conn._events)
-        mock_ch0 = _make_mock_ch0(self.conn._events)
+        mock_io_cls.return_value = _make_mock_io(self.conn)
+        mock_ch0 = _make_mock_ch0(self.conn)
         mock_ch0.heartbeat_interval = 60
         mock_ch0_cls.return_value = mock_ch0
         with mock.patch(
@@ -201,8 +199,8 @@ class TestConnectionConnect(unittest.TestCase):
     def test_heartbeat_not_started_when_interval_zero(
         self, mock_ch0_cls, mock_io_cls
     ):
-        mock_io_cls.return_value = _make_mock_io(self.conn._events)
-        mock_ch0_cls.return_value = _make_mock_ch0(self.conn._events)
+        mock_io_cls.return_value = _make_mock_io(self.conn)
+        mock_ch0_cls.return_value = _make_mock_ch0(self.conn)
         with mock.patch(
             'rabbitpy.connection.heartbeat_mod.Heartbeat'
         ) as mock_hb_cls:
@@ -369,3 +367,82 @@ class TestConnectionProperties(unittest.TestCase):
         conn = _make_conn()
         conn._events.set(events.CONNECTION_BLOCKED)
         self.assertTrue(conn.blocked)
+
+
+class TestConnectionLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.conn = _make_conn()
+        self.conn._set_state(self.conn.OPEN)
+        self.io = mock.MagicMock()
+        self.conn._io = self.io
+        self.channel0 = mock.MagicMock()
+        self.conn._channel0 = self.channel0
+        self.heartbeat = mock.MagicMock()
+        self.conn._heartbeat = self.heartbeat
+
+    def test_close_stops_io_when_channel_close_raises(self):
+        ch = mock.MagicMock(closed=False)
+        ch.close.side_effect = exceptions.ConnectionResetException()
+        self.conn._channels[1] = ch
+        self.conn.close()
+        self.io.stop.assert_called_once_with()
+        self.heartbeat.stop.assert_called_once_with()
+        self.assertTrue(self.conn.is_closed)
+
+    def test_close_after_connection_lost_skips_channels(self):
+        ch = mock.MagicMock(closed=False)
+        self.conn._channels[1] = ch
+        self.conn._set_state(self.conn.CLOSED)
+        self.conn.close()
+        ch.close.assert_not_called()
+        self.channel0.close.assert_not_called()
+        self.io.stop.assert_called_once_with()
+
+    def test_io_closed_while_open_marks_closed(self):
+        self.conn._on_io_closed(self.io)
+        self.assertTrue(self.conn.is_closed)
+        self.heartbeat.stop.assert_called_once_with()
+
+    def test_io_closed_while_opening_is_left_to_connect(self):
+        self.conn._set_state(self.conn.OPENING)
+        self.conn._on_io_closed(self.io)
+        self.assertTrue(self.conn.is_opening)
+
+    def test_io_closed_from_previous_io_is_ignored(self):
+        self.conn._on_io_closed(mock.MagicMock())
+        self.assertTrue(self.conn.is_open)
+        self.heartbeat.stop.assert_not_called()
+
+    @mock.patch('rabbitpy.connection.io.IO')
+    @mock.patch('rabbitpy.connection.channel0.Channel0')
+    def test_connect_closes_previous_channels(self, mock_ch0_cls, mock_io_cls):
+        old_channel = mock.MagicMock()
+        self.conn._channels[1] = old_channel
+        mock_io_cls.return_value = _make_mock_io(self.conn)
+        mock_ch0_cls.return_value = _make_mock_ch0(self.conn)
+        self.conn.connect()
+        old_channel._set_state.assert_called_once_with(old_channel.CLOSED)
+        self.assertEqual(self.conn._channels, {})
+
+    @mock.patch('rabbitpy.connection.io.IO')
+    @mock.patch('rabbitpy.connection.channel0.Channel0')
+    def test_connect_uses_new_events(self, mock_ch0_cls, mock_io_cls):
+        old_events = self.conn._events
+        old_events.set(events.CHANNEL0_OPENED)
+        old_events.set(events.CONNECTION_BLOCKED)
+        mock_io_cls.return_value = _make_mock_io(self.conn)
+        mock_ch0_cls.return_value = _make_mock_ch0(self.conn)
+        self.conn.connect()
+        self.assertIsNot(self.conn._events, old_events)
+        self.assertFalse(self.conn.blocked)
+
+    @mock.patch('rabbitpy.connection.io.IO')
+    @mock.patch('rabbitpy.connection.channel0.Channel0')
+    def test_socket_timeout_stops_io(self, mock_ch0_cls, mock_io_cls):
+        mock_io = _make_mock_io(self.conn, signal_opened=False)
+        mock_io_cls.return_value = mock_io
+        self.conn._args['timeout'] = 0.01  # pyright: ignore[reportGeneralTypeIssues]
+        with self.assertRaises(RuntimeError):
+            self.conn.connect()
+        mock_io.stop.assert_called_once_with()
+        self.assertTrue(self.conn.is_closed)

@@ -129,16 +129,14 @@ class Connection(state.StatefulBase):
     ) -> bool | None:
         """Close the connection when the context exits"""
         if exc_type and exc_val:
-            self._stop_io()
-            self._set_state(self.CLOSED)
+            self._abort()
             return False  # Re-raise the original exception
         try:
             exc = self._exceptions.get_nowait()
         except queue.Empty:
             pass
         else:
-            self._stop_io()
-            self._set_state(self.CLOSED)
+            self._abort()
             raise exc
         self.close()
         return None
@@ -215,23 +213,32 @@ class Connection(state.StatefulBase):
 
     def close(self) -> None:
         """Close the connection to RabbitMQ, including all open channels."""
-        self._set_state(self.CLOSING)
-        self._close_channels()
-        if self._heartbeat is not None:
-            self._heartbeat.stop()
-            self._heartbeat = None
-        if self._channel0 is not None:
-            self._channel0.close()
-        self._events.clear(events.CONNECTION_EVENT)
-        self._events.clear(events.SOCKET_CLOSE)
-        self._events.clear(events.SOCKET_CLOSED)
-        self._events.clear(events.SOCKET_OPENED)
-        self._stop_io()
-        self._set_state(self.CLOSED)
+        try:
+            if not self.is_closed:
+                self._set_state(self.CLOSING)
+                self._close_channels()
+                if self._channel0 is not None:
+                    self._channel0.close()
+        finally:
+            self._abort()
 
     def connect(self) -> None:
         """Connect to RabbitMQ and negotiate the AMQP connection."""
         self._set_state(self.OPENING)
+
+        # New objects for each connect, so that no event or exception from
+        # an earlier connection is seen as current (a stale CHANNEL0_OPENED
+        # skips the wait for the AMQP handshake).
+        self._events = events.Events()
+        self._exceptions = queue.Queue()
+
+        # Channels from an earlier connection use its queues and write
+        # trigger. Mark them closed and remove them, so that close() does
+        # not wait for their responses.
+        for ch in self._channels.values():
+            ch._set_state(ch.CLOSED)
+        self._channels = {}
+        self._freed_channel_ids = set()
 
         self._channel0 = channel0.Channel0(
             args=self._args,
@@ -239,7 +246,7 @@ class Connection(state.StatefulBase):
             exceptions_queue=self._exceptions,
         )
 
-        self._io = io.IO(
+        new_io = io.IO(
             self._args['host'],
             self._args['port'],
             self._args['ssl'],
@@ -247,48 +254,19 @@ class Connection(state.StatefulBase):
             self._events,
             self._exceptions,
             self._args['timeout'],
+            on_close=lambda: self._on_io_closed(new_io),
         )
+        self._io = new_io
         self._io.add_channel(0, self._channel0.pending_frames)
-        self._io.start()
-
-        # Wait for the TCP socket to open
-        socket_opened = events.SOCKET_OPENED
-        while self.is_opening and not self._events.is_set(socket_opened):
-            if not self._exceptions.empty():
-                exception = self._exceptions.get()
-                raise exception
-
-            self._events.wait(socket_opened, self._args['timeout'])
-            if not self._events.is_set(socket_opened):
-                raise RuntimeError('Timeout waiting for opening the socket')
-
-        # If the socket could not be opened, clean up and return
-        if self.is_closed:
-            return self.close()
-
-        # Start AMQP channel-0 negotiation in its own thread
-        self._channel0.start(self._io)
-
-        # Wait for the AMQP handshake to complete (#133, #124: proper timeout
-        # prevents indefinite hang when the server comes up mid-retry or
-        # returns an error such as an invalid vhost)
-        negotiation_timeout = max(self._args['timeout'] * 5, 15)
-        deadline = time.monotonic() + negotiation_timeout
-        while time.monotonic() < deadline:
-            if self._events.is_set(events.CHANNEL0_OPENED):
-                break
-            if not self._exceptions.empty():
-                exception = self._exceptions.get()
-                self._stop_io()
-                self._set_state(self.CLOSED)
-                raise exception
-            time.sleep(0.01)
-        else:
-            self._stop_io()
-            self._set_state(self.CLOSED)
-            raise RuntimeError(
-                'Timeout waiting for AMQP connection negotiation'
-            )
+        try:
+            self._io.start()
+            self._wait_for_socket()
+            # Start AMQP channel-0 negotiation in its own thread
+            self._channel0.start(self._io)
+            self._wait_for_handshake()
+        except BaseException:
+            self._abort()
+            raise
 
         # Start the heartbeat keeper if the server requires it
         if self._channel0.heartbeat_interval:
@@ -305,14 +283,49 @@ class Connection(state.StatefulBase):
     # Private helpers
     # -------------------------------------------------------------------------
 
+    def _abort(self) -> None:
+        """Stop the heartbeat and IO threads and mark the connection closed,
+        without the AMQP close handshake.
+
+        """
+        self._stop_heartbeat()
+        self._stop_io()
+        self._set_state(self.CLOSED)
+
     def _close_channels(self) -> None:
         """Close all open channels."""
         for ch in list(self._channels.values()):
             if not ch.closed:
                 try:
                     ch.close()
-                except OSError as exc:
+                except (OSError, exceptions.RabbitpyException) as exc:
                     LOGGER.debug('Error closing channel: %r', exc)
+
+    def _wait_for_socket(self) -> None:
+        """Wait for the TCP socket to open."""
+        socket_opened = events.SOCKET_OPENED
+        while self.is_opening and not self._events.is_set(socket_opened):
+            if not self._exceptions.empty():
+                raise self._exceptions.get()
+            self._events.wait(socket_opened, self._args['timeout'])
+            if not self._events.is_set(socket_opened):
+                raise RuntimeError('Timeout waiting for opening the socket')
+
+    def _wait_for_handshake(self) -> None:
+        """Wait for the AMQP handshake to complete (#133, #124: proper timeout
+        prevents indefinite hang when the server comes up mid-retry or
+        returns an error such as an invalid vhost).
+
+        """
+        negotiation_timeout = max(self._args['timeout'] * 5, 15)
+        deadline = time.monotonic() + negotiation_timeout
+        while time.monotonic() < deadline:
+            if self._events.is_set(events.CHANNEL0_OPENED):
+                return
+            if not self._exceptions.empty():
+                raise self._exceptions.get()
+            time.sleep(0.01)
+        raise RuntimeError('Timeout waiting for AMQP connection negotiation')
 
     def _get_next_channel_id(self) -> int:
         """Return the next available channel ID.
@@ -339,6 +352,30 @@ class Connection(state.StatefulBase):
         if next_id > self._channel0.maximum_channels:
             raise exceptions.TooManyChannelsError
         return next_id
+
+    def _on_io_closed(self, io_obj: io.IO) -> None:
+        """Invoked by the IO thread when the socket is closed.
+
+        A socket that closes while the connection is open means that the
+        connection is lost. Mark it as closed so that channels waiting for a
+        frame stop waiting. While opening, connect() handles the failure.
+        Ignore a close from an IO object of an earlier connect() attempt.
+
+        """
+        if io_obj is not self._io:
+            LOGGER.debug('Ignoring close from a previous IO object')
+            return
+        if self.is_open or self.is_closing:
+            LOGGER.debug('Socket closed, marking the connection as closed')
+            self._stop_heartbeat()
+            self._set_state(self.CLOSED)
+
+    def _stop_heartbeat(self) -> None:
+        """Stop the heartbeat timer, if it is running."""
+        heartbeat = self._heartbeat
+        self._heartbeat = None
+        if heartbeat is not None:
+            heartbeat.stop()
 
     def _stop_io(self) -> None:
         """Signal the IO thread to stop and wait for it to finish.

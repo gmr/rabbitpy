@@ -1,6 +1,9 @@
 """Common base class for objects that need to maintain state."""
 
+import logging
 import typing
+
+LOGGER = logging.getLogger(__name__)
 
 
 class StatefulBase:
@@ -35,6 +38,11 @@ class StatefulBase:
         """
         if value not in self.STATES.keys():
             raise ValueError(f'Invalid state value: {value}')
+        LOGGER.debug(
+            '%s setting state to %r',
+            self.__class__.__name__,
+            self.STATES[value],
+        )
         self._state = value
 
     @property
@@ -45,7 +53,7 @@ class StatefulBase:
     @property
     def closed(self) -> bool:
         """Alias for is_closed for backward compatibility."""
-        return self._state == self.CLOSED
+        return self.is_closed
 
     @property
     def is_closing(self) -> bool:
