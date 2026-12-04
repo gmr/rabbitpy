@@ -99,10 +99,16 @@ class ConnectionLossTestCase(unittest.TestCase):
             rabbitpy.Queue(channel, self.queue_name).declare()
 
     def tearDown(self):
+        try:
+            deleted = run_with_timeout(self, self._delete_queue)
+        finally:
+            run_with_timeout(self, self.connection.close)
+        self.assertNotIsInstance(deleted, BaseException)
+
+    def _delete_queue(self):
         with rabbitpy.Connection(os.environ['RABBITMQ_URL']) as conn:
             with conn.channel() as channel:
                 rabbitpy.Queue(channel, self.queue_name).delete()
-        run_with_timeout(self, self.connection.close)
 
     def _start_consumers(self):
         """Start one blocking and one polling consumer, each in a thread."""
@@ -192,7 +198,8 @@ class ReconnectTestCase(unittest.TestCase):
     def test_reconnect_waits_for_handshake(self):
         connection = rabbitpy.Connection(os.environ['RABBITMQ_URL'])
         connection.close()
-        connection.connect()
+        connected = run_with_timeout(self, connection.connect)
+        self.assertNotIsInstance(connected, BaseException)
         try:
             self.assertTrue(connection._channel0.open)  # type: ignore[union-attr]
             self.assertFalse(connection.blocked)
@@ -200,4 +207,5 @@ class ReconnectTestCase(unittest.TestCase):
             with connection.channel() as channel:
                 self.assertTrue(channel.open)
         finally:
-            connection.close()
+            closed = run_with_timeout(self, connection.close)
+        self.assertNotIsInstance(closed, BaseException)
