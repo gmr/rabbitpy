@@ -158,7 +158,7 @@ class ConnectionLossTestCase(unittest.TestCase):
         base_url = f'{url.scheme}://{url.hostname}:{url.port}/api'
         token = base64.b64encode(b'guest:guest').decode()
         headers = {'Authorization': f'Basic {token}'}
-        vhost = url.path.lstrip('/') or '%2F'
+        vhost = parse.quote(self.connection.args['virtual_host'], safe='')
         queue_url = f'{base_url}/queues/{vhost}/{self.queue_name}'
         # Docker NAT hides the client port. Find the connection of the
         # consumers on the queue of this test.
