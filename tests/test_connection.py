@@ -399,14 +399,30 @@ class TestConnectionLifecycle(unittest.TestCase):
         self.io.stop.assert_called_once_with()
 
     def test_io_closed_while_open_marks_closed(self):
-        self.conn._on_io_closed()
+        self.conn._on_io_closed(self.io)
         self.assertTrue(self.conn.is_closed)
         self.heartbeat.stop.assert_called_once_with()
 
     def test_io_closed_while_opening_is_left_to_connect(self):
         self.conn._set_state(self.conn.OPENING)
-        self.conn._on_io_closed()
+        self.conn._on_io_closed(self.io)
         self.assertTrue(self.conn.is_opening)
+
+    def test_io_closed_from_previous_io_is_ignored(self):
+        self.conn._on_io_closed(mock.MagicMock())
+        self.assertTrue(self.conn.is_open)
+        self.heartbeat.stop.assert_not_called()
+
+    @mock.patch('rabbitpy.connection.io.IO')
+    @mock.patch('rabbitpy.connection.channel0.Channel0')
+    def test_connect_closes_previous_channels(self, mock_ch0_cls, mock_io_cls):
+        old_channel = mock.MagicMock()
+        self.conn._channels[1] = old_channel
+        mock_io_cls.return_value = _make_mock_io(self.conn)
+        mock_ch0_cls.return_value = _make_mock_ch0(self.conn)
+        self.conn.connect()
+        old_channel._set_state.assert_called_once_with(old_channel.CLOSED)
+        self.assertEqual(self.conn._channels, {})
 
     @mock.patch('rabbitpy.connection.io.IO')
     @mock.patch('rabbitpy.connection.channel0.Channel0')

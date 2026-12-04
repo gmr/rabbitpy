@@ -232,13 +232,21 @@ class Connection(state.StatefulBase):
         self._events = events.Events()
         self._exceptions = queue.Queue()
 
+        # Channels from an earlier connection use its queues and write
+        # trigger. Mark them closed and remove them, so that close() does
+        # not wait for their responses.
+        for ch in self._channels.values():
+            ch._set_state(ch.CLOSED)
+        self._channels = {}
+        self._freed_channel_ids = set()
+
         self._channel0 = channel0.Channel0(
             args=self._args,
             events=self._events,
             exceptions_queue=self._exceptions,
         )
 
-        self._io = io.IO(
+        new_io = io.IO(
             self._args['host'],
             self._args['port'],
             self._args['ssl'],
@@ -246,8 +254,9 @@ class Connection(state.StatefulBase):
             self._events,
             self._exceptions,
             self._args['timeout'],
-            on_close=self._on_io_closed,
+            on_close=lambda: self._on_io_closed(new_io),
         )
+        self._io = new_io
         self._io.add_channel(0, self._channel0.pending_frames)
         try:
             self._io.start()
@@ -344,14 +353,18 @@ class Connection(state.StatefulBase):
             raise exceptions.TooManyChannelsError
         return next_id
 
-    def _on_io_closed(self) -> None:
+    def _on_io_closed(self, io_obj: io.IO) -> None:
         """Invoked by the IO thread when the socket is closed.
 
         A socket that closes while the connection is open means that the
         connection is lost. Mark it as closed so that channels waiting for a
         frame stop waiting. While opening, connect() handles the failure.
+        Ignore a close from an IO object of an earlier connect() attempt.
 
         """
+        if io_obj is not self._io:
+            LOGGER.debug('Ignoring close from a previous IO object')
+            return
         if self.is_open or self.is_closing:
             LOGGER.debug('Socket closed, marking the connection as closed')
             self._stop_heartbeat()

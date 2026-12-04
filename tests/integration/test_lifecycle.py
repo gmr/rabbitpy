@@ -158,26 +158,30 @@ class ConnectionLossTestCase(unittest.TestCase):
         base_url = f'{url.scheme}://{url.hostname}:{url.port}/api'
         token = base64.b64encode(b'guest:guest').decode()
         headers = {'Authorization': f'Basic {token}'}
-        # Docker NAT hides the client port, so close the newest rabbitpy
-        # connection. It is the one that setUp opened.
+        vhost = url.path.lstrip('/') or '%2F'
+        queue_url = f'{base_url}/queues/{vhost}/{self.queue_name}'
+        # Docker NAT hides the client port. Find the connection of the
+        # consumers on the queue of this test.
         deadline = time.monotonic() + TIMEOUT
         while time.monotonic() < deadline:
-            req = request.Request(f'{base_url}/connections', headers=headers)
-            with request.urlopen(req) as response:
-                connections = [
-                    conn
-                    for conn in json.load(response)
-                    if conn['client_properties'].get('product') == 'rabbitpy'
-                ]
-            if connections:
-                conn = max(connections, key=lambda c: c['connected_at'])
-                name = parse.quote(conn['name'], safe='')
+            req = request.Request(queue_url, headers=headers)
+            with request.urlopen(req, timeout=TIMEOUT) as response:
+                names = {
+                    consumer['channel_details']['connection_name']
+                    for consumer in json.load(response).get(
+                        'consumer_details', []
+                    )
+                }
+            if len(names) > 1:
+                self.fail(f'Consumers on more than one connection: {names}')
+            if names:
+                name = parse.quote(names.pop(), safe='')
                 req = request.Request(
                     f'{base_url}/connections/{name}',
                     headers=headers,
                     method='DELETE',
                 )
-                request.urlopen(req).close()
+                request.urlopen(req, timeout=TIMEOUT).close()
                 return
             time.sleep(0.5)
         self.fail('Connection not found in the management API')
