@@ -13,7 +13,7 @@ import typing
 
 from pamqp import base, body, commands, header, heartbeat
 
-from rabbitpy import exceptions, utils
+from rabbitpy import exceptions, state, utils
 
 if typing.TYPE_CHECKING:
     from rabbitpy import channel as chan
@@ -92,79 +92,18 @@ class AMQPClass(ChannelWriter):  # pylint: disable=too-few-public-methods
         self.name = name
 
 
-class StatefulObject(utils.DebuggingOptimizationMixin):
-    """Base object for rabbitpy classes that need to maintain state such as
-    connection and channel.
-
-    """
-
-    CLOSED = 0
-    CLOSING = 1
-    OPEN = 2
-    OPENING = 3
-
-    STATES = {0: 'Closed', 1: 'Closing', 2: 'Open', 3: 'Opening'}
-
-    def __init__(self):
-        """Create a new instance of the object defaulting to a closed state."""
-        super().__init__()
-        self._state: int = self.CLOSED
-
-    def _set_state(self, value: int) -> None:
-        """Set the state to the specified value, validating it is a supported
-        state value.
-
-        :param value: The new state value
-
-        """
-        if value not in self.STATES.keys():
-            raise ValueError(f'Invalid state value: {value!r}')
-        if self._is_debugging:
-            LOGGER.debug(
-                '%s setting state to %r',
-                self.__class__.__name__,
-                self.STATES[value],
-            )
-        self._state = value
-
-    @property
-    def closed(self) -> bool:
-        """Returns True if in the CLOSED runtime state"""
-        return self._state == self.CLOSED
-
-    @property
-    def closing(self) -> bool:
-        """Returns True if in the CLOSING runtime state"""
-        return self._state == self.CLOSING
-
-    @property
-    def open(self) -> bool:
-        """Returns True if in the OPEN runtime state"""
-        return self._state == self.OPEN
-
-    @property
-    def opening(self) -> bool:
-        """Returns True if in the OPENING runtime state"""
-        return self._state == self.OPENING
-
-    @property
-    def state(self) -> int:
-        """Return the runtime state value"""
-        return self._state
-
-    @property
-    def state_description(self) -> str:
-        """Returns the text based description of the runtime state"""
-        return self.STATES[self._state]
-
-
-class AMQPChannel(StatefulObject):
+class AMQPChannel(state.StatefulBase, utils.DebuggingOptimizationMixin):
     """Base AMQP Channel Object"""
 
     CLOSE_REQUEST_FRAME = commands.Channel.Close
     DEFAULT_CLOSE_CODE = 200
     DEFAULT_CLOSE_REASON = 'Normal Shutdown'
     REMOTE_CLOSED = 0x04
+
+    STATES: typing.ClassVar[dict[int, str]] = {
+        **state.StatefulBase.STATES,
+        REMOTE_CLOSED: 'Remotely Closed',
+    }
 
     def __init__(
         self,
@@ -190,6 +129,11 @@ class AMQPChannel(StatefulObject):
         self._write_lock = threading.Lock()
         self._write_queue: queue.Queue | None = None
         self._write_trigger: socket.socket = write_trigger
+
+    @property
+    def is_closed(self) -> bool:
+        """Returns True if closed by the client or by RabbitMQ"""
+        return self._state in (self.CLOSED, self.REMOTE_CLOSED)
 
     def __int__(self) -> int:
         """Return the numeric channel ID"""
@@ -268,9 +212,7 @@ class AMQPChannel(StatefulObject):
         if self._can_write():
             if self._is_debugging:
                 LOGGER.debug('Writing frame: %s', value.name)
-            with self._write_lock:
-                self._write_queue.put((self._channel_id, value))
-            self._trigger_write()
+            self._enqueue(value)
 
     def write_frames(self, frames: list[base.Frame]) -> None:
         """Add a list of frames for the IOWriter object to write to the socket
@@ -284,10 +226,14 @@ class AMQPChannel(StatefulObject):
                 LOGGER.debug(
                     'Writing frames: %r', [frame.name for frame in frames]
                 )
-            with self._write_lock:
-                for frame in frames:
-                    self._write_queue.put((self._channel_id, frame))
-            self._trigger_write()
+            self._enqueue(*frames)
+
+    def _enqueue(self, *frames: base.Frame | heartbeat.Heartbeat) -> None:
+        """Put the frames in the write queue without the state checks."""
+        with self._write_lock:
+            for frame in frames:
+                self._write_queue.put((self._channel_id, frame))
+        self._trigger_write()
 
     def _build_close_frame(self) -> commands.Channel.Close:
         """Return the proper close frame for this object."""
@@ -330,12 +276,6 @@ class AMQPChannel(StatefulObject):
                 LOGGER.debug('Channel closed')
             self._on_remote_close(value)
 
-    def _force_close(self) -> None:
-        """Force the channel to mark itself as closed"""
-        self._set_state(self.CLOSED)
-        if self._is_debugging:
-            LOGGER.debug('Channel #%i closed', self._channel_id)
-
     def _interrupt_wait_on_frame(
         self, callback: typing.Callable, *args
     ) -> None:
@@ -377,6 +317,9 @@ class AMQPChannel(StatefulObject):
         :raises: exceptions.AMQPException
 
         """
+        # Reply with Channel.CloseOk so RabbitMQ frees the channel ID. Skip
+        # the write_frame checks: they raise once the channel is closing.
+        self._enqueue(commands.Channel.CloseOk())
         self._set_state(self.REMOTE_CLOSED)
         if value.reply_code in exceptions.AMQP:
             LOGGER.error(
@@ -496,3 +439,5 @@ class AMQPChannel(StatefulObject):
         # Clear here to ensure out of processing loop before proceeding
         if self._interrupt_is_set:
             self._on_interrupt_set()
+        elif self._connection.closed:
+            raise exceptions.ConnectionClosed()

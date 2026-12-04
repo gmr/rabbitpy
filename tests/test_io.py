@@ -550,3 +550,32 @@ class Error35(OSError):
     def __init__(self, errno, *args):
         super().__init__(*args)
         self.errno = errno
+
+
+class TestIOClose(TestCase):
+    def setUp(self):
+        super().setUp()
+        self.on_close = mock.Mock()
+        self.io = io.IO(
+            'localhost',
+            5672,
+            False,
+            _DEFAULT_SSL_OPTIONS,
+            self.events,
+            self.exceptions,
+            on_close=self.on_close,
+        )
+        self.io.add_channel(1, self.read_queue)
+
+    def test_close_invokes_on_close(self):
+        self.io.close()
+        self.on_close.assert_called_once_with()
+
+    def test_close_wakes_channel_readers(self):
+        self.io.close()
+        self.assertIsNone(self.read_queue.get_nowait())
+
+    def test_exception_ignored_after_close_requested(self):
+        self.events.set(events.CHANNEL0_CLOSE)
+        self.io._add_exception(exceptions.ConnectionResetException())
+        self.assertTrue(self.exceptions.empty())

@@ -12,9 +12,7 @@ CHANNEL0_CLOSE = 0x01
 CHANNEL0_CLOSED = 0x02
 CHANNEL0_OPENED = 0x03
 CONNECTION_BLOCKED = 0x04
-CONNECTION_EVENT = 0x05
 EXCEPTION_RAISED = 0x06
-SOCKET_CLOSE = 0x07
 SOCKET_CLOSED = 0x08
 SOCKET_OPENED = 0x09
 
@@ -23,9 +21,7 @@ DESCRIPTIONS = {
     0x02: 'Channel 0 Closed',
     0x03: 'Channel 0 Opened',
     0x04: 'Connection is blocked',
-    0x05: 'Connection Event Occurred',
     0x06: 'Exception Raised',
-    0x07: 'Socket Close Requested',
     0x08: 'Socket Closed',
     0x09: 'Socket Connected',
 }
@@ -59,9 +55,7 @@ class Events:
             CHANNEL0_CLOSED,
             CHANNEL0_OPENED,
             CONNECTION_BLOCKED,
-            CONNECTION_EVENT,
             EXCEPTION_RAISED,
-            SOCKET_CLOSE,
             SOCKET_CLOSED,
             SOCKET_OPENED,
         ]:

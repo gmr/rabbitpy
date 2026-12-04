@@ -1,0 +1,199 @@
+"""Integration tests for channel and connection lifecycle edge cases.
+
+Each test runs the operation under test in a thread with a timeout, so that
+a hang shows as a test failure and not as a stuck test run.
+
+"""
+
+import base64
+import json
+import os
+import pathlib
+import socket
+import threading
+import time
+import unittest
+import uuid
+from urllib import parse, request
+
+import dotenv
+
+import rabbitpy
+from rabbitpy import events, exceptions
+
+dotenv.load_dotenv(pathlib.Path(__file__).parent.parent.parent / '.env')
+
+TIMEOUT = 10
+
+
+def run_with_timeout(test, func, timeout=TIMEOUT):
+    """Run func in a thread. Fail the test if it does not finish in time.
+
+    Return the value of func, or the exception that it raised.
+
+    """
+    result = {}
+
+    def target():
+        try:
+            result['value'] = func()
+        except BaseException as error:  # noqa: BLE001
+            result['value'] = error
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    test.assertFalse(thread.is_alive(), f'{func!r} did not finish in time')
+    return result.get('value')
+
+
+@unittest.skipUnless(os.environ.get('RABBITMQ_URL'), 'RABBITMQ_URL not set')
+class ChannelLifecycleTestCase(unittest.TestCase):
+    def setUp(self):
+        self.connection = rabbitpy.Connection(os.environ['RABBITMQ_URL'])
+        self.missing = f'missing-{uuid.uuid4()}'
+
+    def tearDown(self):
+        if not self.connection.closed:
+            self.connection.close()
+
+    def test_rpc_after_remote_close_raises(self):
+        channel = self.connection.channel()
+        with self.assertRaises(exceptions.AMQPNotFound):
+            rabbitpy.Queue(channel, self.missing).declare(passive=True)
+        self.assertTrue(channel.closed)
+        result = run_with_timeout(
+            self, lambda: rabbitpy.Queue(channel, self.missing).declare()
+        )
+        self.assertIsInstance(result, exceptions.ChannelClosedException)
+
+    def test_new_channel_after_remote_close_in_context(self):
+        with self.assertRaises(exceptions.AMQPNotFound):
+            with self.connection.channel() as channel:
+                rabbitpy.Queue(channel, self.missing).declare(passive=True)
+        result = run_with_timeout(self, self._declare_on_new_channel)
+        self.assertEqual(result, (0, 0))
+
+    def test_new_channel_after_user_exception_in_context(self):
+        with self.assertRaises(ValueError):
+            with self.connection.channel():
+                raise ValueError('user error')
+        result = run_with_timeout(self, self._declare_on_new_channel)
+        self.assertEqual(result, (0, 0))
+        self.assertTrue(self.connection.is_open)
+
+    def _declare_on_new_channel(self):
+        channel = self.connection.channel()
+        queue = rabbitpy.Queue(
+            channel, f'lifecycle-{uuid.uuid4()}', auto_delete=True
+        )
+        return queue.declare()
+
+
+@unittest.skipUnless(os.environ.get('RABBITMQ_URL'), 'RABBITMQ_URL not set')
+class ConnectionLossTestCase(unittest.TestCase):
+    def setUp(self):
+        self.connection = rabbitpy.Connection(os.environ['RABBITMQ_URL'])
+        self.queue_name = f'lifecycle-{uuid.uuid4()}'
+        with self.connection.channel() as channel:
+            rabbitpy.Queue(channel, self.queue_name).declare()
+
+    def tearDown(self):
+        with rabbitpy.Connection(os.environ['RABBITMQ_URL']) as conn:
+            with conn.channel() as channel:
+                rabbitpy.Queue(channel, self.queue_name).delete()
+        run_with_timeout(self, self.connection.close)
+
+    def _start_consumers(self):
+        """Start one blocking and one polling consumer, each in a thread."""
+        results = {}
+        threads = []
+        for blocking_read in (True, False):
+            channel = self.connection.channel(blocking_read=blocking_read)
+            queue = rabbitpy.Queue(channel, self.queue_name)
+
+            def consume(queue=queue, key=blocking_read):
+                try:
+                    for _message in queue.consume():
+                        pass
+                except BaseException as error:  # noqa: BLE001
+                    results[key] = error
+
+            thread = threading.Thread(target=consume, daemon=True)
+            thread.start()
+            threads.append(thread)
+        time.sleep(0.5)  # Let both consumers enter their wait loop
+        return threads, results
+
+    def _assert_consumers_stopped(self, threads, results):
+        for thread in threads:
+            thread.join(TIMEOUT)
+            self.assertFalse(thread.is_alive(), 'consumer did not stop')
+        for key in (True, False):
+            # One consumer gets the error that closed the connection; the
+            # others get ConnectionClosed.
+            self.assertIsInstance(
+                results.get(key),
+                exceptions.ConnectionException | exceptions.AMQPException,
+            )
+        self.assertTrue(self.connection.closed)
+        self.assertFalse(self.connection.is_open)
+
+    def test_socket_loss_stops_waiting_consumers(self):
+        threads, results = self._start_consumers()
+        sock = self.connection._io._socket  # type: ignore[union-attr]
+        sock.shutdown(socket.SHUT_RDWR)  # type: ignore[union-attr]
+        self._assert_consumers_stopped(threads, results)
+
+    @unittest.skipUnless(
+        os.environ.get('MANAGEMENT_URL'), 'MANAGEMENT_URL not set'
+    )
+    def test_server_close_stops_waiting_consumers(self):
+        threads, results = self._start_consumers()
+        self._close_with_management_api()
+        self._assert_consumers_stopped(threads, results)
+
+    def _close_with_management_api(self):
+        url = parse.urlsplit(os.environ['MANAGEMENT_URL'])
+        base_url = f'{url.scheme}://{url.hostname}:{url.port}/api'
+        token = base64.b64encode(b'guest:guest').decode()
+        headers = {'Authorization': f'Basic {token}'}
+        # Docker NAT hides the client port, so close the newest rabbitpy
+        # connection. It is the one that setUp opened.
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            req = request.Request(f'{base_url}/connections', headers=headers)
+            with request.urlopen(req) as response:
+                connections = [
+                    conn
+                    for conn in json.load(response)
+                    if conn['client_properties'].get('product') == 'rabbitpy'
+                ]
+            if connections:
+                conn = max(connections, key=lambda c: c['connected_at'])
+                name = parse.quote(conn['name'], safe='')
+                req = request.Request(
+                    f'{base_url}/connections/{name}',
+                    headers=headers,
+                    method='DELETE',
+                )
+                request.urlopen(req).close()
+                return
+            time.sleep(0.5)
+        self.fail('Connection not found in the management API')
+
+
+@unittest.skipUnless(os.environ.get('RABBITMQ_URL'), 'RABBITMQ_URL not set')
+class ReconnectTestCase(unittest.TestCase):
+    def test_reconnect_waits_for_handshake(self):
+        connection = rabbitpy.Connection(os.environ['RABBITMQ_URL'])
+        connection.close()
+        connection.connect()
+        try:
+            self.assertTrue(connection._channel0.open)  # type: ignore[union-attr]
+            self.assertFalse(connection.blocked)
+            self.assertFalse(connection._events.is_set(events.CHANNEL0_CLOSE))
+            with connection.channel() as channel:
+                self.assertTrue(channel.open)
+        finally:
+            connection.close()

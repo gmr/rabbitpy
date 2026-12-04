@@ -71,9 +71,6 @@ class Channel(base.AMQPChannel):
 
     """
 
-    STATES = base.AMQPChannel.STATES
-    STATES[0x04] = 'Remotely Closed'
-
     def __init__(
         self,
         channel_id: int,
@@ -120,7 +117,15 @@ class Channel(base.AMQPChannel):
         """
         if exc_type and exc_val:
             LOGGER.debug('Exiting due to exception: %r', exc_val)
-            self._set_state(self.CLOSED)
+            # Close on the server too, or RabbitMQ keeps the channel open
+            # and rejects the next Channel.Open for this ID (504).
+            if self.open and not self._connection.closed:
+                try:
+                    self.close()
+                except Exception as error:  # noqa: BLE001
+                    LOGGER.debug('Error closing channel: %r', error)
+            if not self.closed:  # Keep REMOTE_CLOSED if it is set
+                self._set_state(self.CLOSED)
             raise exc_val
         if self.open:
             self.close()

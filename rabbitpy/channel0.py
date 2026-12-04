@@ -89,8 +89,13 @@ class Channel0(threading.Thread):
         return self._properties
 
     def close(self) -> None:
-        """Send Connection.Close if the connection is currently open."""
+        """Send Connection.Close if the connection is currently open, then
+        wait for Connection.CloseOk so that the frame is sent before the
+        socket is closed.
+
+        """
         if self._open and self._io is not None:
+            self._events.set(ev_module.CHANNEL0_CLOSE)
             try:
                 self._io.write_frame(
                     0,
@@ -103,6 +108,10 @@ class Channel0(threading.Thread):
                 )
             except OSError as exc:
                 LOGGER.debug('Error sending Connection.Close: %r', exc)
+            if not self._events.wait(
+                ev_module.CHANNEL0_CLOSED, self._args['timeout']
+            ):
+                LOGGER.debug('Timeout waiting for Connection.CloseOk')
             self._open = False
 
     def send_heartbeat(self) -> None:
@@ -189,6 +198,7 @@ class Channel0(threading.Thread):
             if frame is None:
                 break
             self._handle_runtime_frame(frame)
+        self._events.set(ev_module.CHANNEL0_CLOSED)
 
     def _handle_runtime_frame(self, frame: pamqp.frame.FrameTypes) -> None:
         """Dispatch a channel-0 frame received after connection is open."""
@@ -198,6 +208,8 @@ class Channel0(threading.Thread):
         elif isinstance(frame, commands.Connection.Unblocked):
             LOGGER.info('Connection is unblocked')
             self._events.clear(ev_module.CONNECTION_BLOCKED)
+        elif isinstance(frame, commands.Connection.CloseOk):
+            self._open = False
         elif isinstance(frame, commands.Connection.Close):
             LOGGER.error(
                 'Server closed the connection (%s): %s',
@@ -210,6 +222,8 @@ class Channel0(threading.Thread):
             )
             self._exceptions.put(exc_cls(frame.reply_code, frame.reply_text))
             self._events.set(ev_module.EXCEPTION_RAISED)
+            # RabbitMQ closes the socket after it receives CloseOk
+            self._io.write_frame(0, commands.Connection.CloseOk())
 
     def _raise_if_server_close(self, frame: pamqp.frame.FrameTypes) -> None:
         """Raise the appropriate exception if the server sent Connection.Close.
